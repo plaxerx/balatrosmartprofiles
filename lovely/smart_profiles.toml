@@ -13,3 +13,19 @@ pattern = "self:load_profile(G.SETTINGS.profile or 1)"
 position = "before"
 payload = "self.PROFILES.V = self.PROFILES.V or {}"
 match_indent = true
+
+# Some mods keep profiles of their own (Cryptid's M1-M3) and only add their slots while they
+# are on. Every profile folder on disk gets a slot, so those profiles stay in the picker and
+# can be loaded from a profile that doesn't run that mod, such as V.
+[[patches]]
+[patches.pattern]
+target = "game.lua"
+pattern = "self:load_profile(G.SETTINGS.profile or 1)"
+position = "before"
+payload = '''
+for _, smpr_dir in ipairs(love.filesystem.getDirectoryItems('')) do
+    if not tonumber(smpr_dir) and not self.PROFILES[smpr_dir] and love.filesystem.getInfo(smpr_dir .. '/profile.jkr') then
+        self.PROFILES[smpr_dir] = {}
+    end
+end'''
+match_indent = true

@@ -158,6 +158,40 @@ local function is_loaded(id)
     return m and m.can_load and not m.disabled
 end
 
+-- A settings file read back as a table, so two files that differ only in key order match.
+local function parsed(text)
+    if not text then return nil end
+    local ok, t = pcall(function() return setfenv(assert(loadstring(text)), {})() end)
+    return ok and t or text
+end
+
+local function same(a, b)
+    if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
+    for k, v in pairs(a) do
+        if not same(v, b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
+
+local function same_file(a, b)
+    return a == b or same(parsed(a), parsed(b))
+end
+
+-- True when the settings files on disk differ from the ones a profile saved.
+local function configs_differ(saved, now)
+    saved = saved or {}
+    for id, text in pairs(now) do
+        if not same_file(saved[id], text) then return true end
+    end
+    for id in pairs(saved) do
+        if now[id] == nil and id ~= SP.mod.id then return true end
+    end
+    return false
+end
+
 -- Writes the settings `data` recorded. Returns true when a mod running now had its settings
 -- changed under it, which only a restart picks up.
 local function apply_configs(data)
@@ -167,7 +201,7 @@ local function apply_configs(data)
             local path = 'config/' .. id .. '.jkr'
             local want = data.configs and data.configs[id]
             local have = love.filesystem.getInfo(path) and love.filesystem.read(path) or nil
-            if want ~= have then
+            if not same_file(want, have) then
                 if want then
                     love.filesystem.createDirectory('config')
                     love.filesystem.write(path, want)
@@ -222,33 +256,31 @@ local function remember_last(p, mods)
     SMODS.save_mod_config(SP.mod)
 end
 
--- Records profile `p`'s mod settings. Its mod list only changes when the player presses Save in
--- the Mods menu; a profile seen for the first time records the mods running now.
-function SP.snapshot(p)
-    local old = SP.read(p)
-    local data = { configs = read_configs(), installed = installed_ids() }
-    data.mods = old and old.mods or current_mods(p)
-    remember_last(p, data.mods)
-    SP.write(p, data)
-end
-
--- Saves the mods running now as profile `p`'s list, along with its mod settings.
+-- Saves the mods and mod settings running now as profile `p`'s own.
 function SP.save_mods(p)
     local data = { configs = read_configs(), installed = installed_ids(), mods = current_mods(p) }
     remember_last(p, data.mods)
     SP.write(p, data)
 end
 
--- True when the mods running now differ from profile `p`'s saved list. V's Multiplayer mods
--- count as on until saved off.
+-- Records a profile seen for the first time. After that its record only changes on Save.
+function SP.snapshot(p)
+    if not SP.read(p) then SP.save_mods(p) end
+end
+
+-- True when the mods or mod settings running now differ from profile `p`'s saved ones. V's
+-- Multiplayer mods count as on until saved off.
 function SP.unsaved(p)
-    local saved = (SP.read(p) or {}).mods or {}
+    local data = SP.read(p) or {}
+    local saved = data.mods or {}
     for name, on in pairs(current_mods(p)) do
         local want = saved[name]
         if p == VANILLA then want = want ~= false end
         if want ~= on then return true end
     end
-    return false
+    -- Settings changed in a mod's config tab are only in memory until written.
+    SMODS.save_all_config()
+    return configs_differ(data.configs, read_configs())
 end
 
 -- The record profile `p` runs from. A numbered profile with none of its own borrows the last
@@ -278,6 +310,38 @@ function SP.target_mods(p, data, keep_current)
         return want
     end
     return (data and data.mods) or SP.mod.config.last_modded or nil
+end
+
+-- Mods that keep profiles of their own and move any other profile into one at start-up:
+-- mod id -> the prefix of their profiles and the one everything else lands in. Cryptid sends
+-- every profile not starting with M to M1 (Cryptid lovely/lib_gameset.toml).
+SP.REDIRECTS = {
+    Cryptid = { prefix = 'M', slot = 'M1' },
+}
+
+local function has_prefix(p, prefix) return tostring(p):sub(1, #prefix) == prefix end
+
+-- The mod that will move profile `p` elsewhere once `p`'s mods load, and the profile it
+-- lands in. Nil when `p` will open as itself.
+function SP.redirect_of(p)
+    if p == VANILLA then return nil end
+    local want, ids = SP.target_mods(p, SP.record_for(p)) or {}, mod_ids()
+    for name, on_now in pairs(disk_mods()) do
+        local on = want[name]
+        if on == nil then on = on_now end
+        local id = ids[name]
+        local r = on and id and SP.REDIRECTS[id]
+        if r and not has_prefix(p, r.prefix) then
+            return (SMODS.Mods[id] and SMODS.Mods[id].name) or id, r.slot
+        end
+    end
+end
+
+-- The running mod that owns profile `p`'s slot, if any.
+local function slot_owner(p)
+    for id, r in pairs(SP.REDIRECTS) do
+        if is_loaded(id) and has_prefix(p, r.prefix) then return id end
+    end
 end
 
 -- Puts profile `p`'s mods and settings on disk. Returns true when the running game no longer
@@ -322,8 +386,8 @@ end
 --============================================================
 -- Profile switching
 --============================================================
--- Records the profile being left, lets vanilla switch, then loads the new profile's mods and
--- settings, restarting when they differ from what is running.
+-- Lets vanilla switch, then loads the new profile's saved mods and settings, restarting when they
+-- differ from what is running. Unsaved changes in the profile being left are dropped.
 local sp_load_profile = G.FUNCS.load_profile
 G.FUNCS.load_profile = function(delete_prof_data)
     local from, to = G.SETTINGS.profile, G.focused_profile
@@ -343,7 +407,10 @@ G.FUNCS.load_profile = function(delete_prof_data)
                 -- profile across the restart.
                 G:save_progress()
                 G.FILE_HANDLER.force = true
-                announce(to == VANILLA and 'Restarting into Vanilla' or ('Restarting with profile ' .. to .. "'s mods"))
+                local mod, slot = SP.redirect_of(to)
+                announce(to == VANILLA and 'Restarting into Vanilla'
+                    or mod and (mod .. ' will open profile ' .. slot .. ' instead')
+                    or ('Restarting with profile ' .. to .. "'s mods"))
                 restart_when_saved()
             end
             return true
@@ -363,16 +430,21 @@ G.FUNCS.delete_profile = function(e)
 end
 
 -- Leaving the mod menu: V re-asserts its fixed list over any toggles (Multiplayer may still
--- be switched), and every profile records its mod settings.
+-- be switched), and changes left unsaved get a reminder.
 local sp_exit_mods = G.FUNCS.exit_mods
 G.FUNCS.exit_mods = function(e)
     SMODS.save_all_config()
     local p = G.SETTINGS.profile
+    local notice
     if p == VANILLA then
-        if apply_mods(SP.target_mods(VANILLA, nil, true)) then announce('Vanilla runs without mods') end
+        if apply_mods(SP.target_mods(VANILLA, nil, true)) then notice = 'Vanilla runs without mods' end
         SMODS.full_restart = mods_differ(SP.boot_mods, disk_mods()) and 1 or 0
     end
     SP.snapshot(p)
+    if not notice and SP.unsaved(p) then
+        notice = 'Unsaved changes: Save to ' .. (p == VANILLA and 'Vanilla' or ('profile ' .. p)) .. ' in Mods'
+    end
+    if notice then announce(notice) end
     return sp_exit_mods(e)
 end
 
@@ -405,9 +477,9 @@ end
 --============================================================
 -- Save button
 --============================================================
--- A button beside the Mods menu's page selector saves the mods running now as the current
--- profile's list. It lights up when there are toggles to save and greys out once saved. Its
--- label never changes, so the menu never re-lays itself out while open.
+-- A button beside the Mods menu's page selector saves the mods and mod settings running now as
+-- the current profile's. It lights up when there are changes to save and greys out once saved.
+-- Its label never changes, so the menu never re-lays itself out while open.
 local SAVE_W, SAVE_GAP = 3.4, 0.05
 
 local function profile_label(p)
@@ -483,25 +555,41 @@ end
 --============================================================
 -- Profile picker
 --============================================================
+-- Every profile slot: V, 1-3, then any a mod added (Cryptid's M1-M3) or found on disk.
+local function profile_keys()
+    local keys, extra = { VANILLA, 1, 2, 3 }, {}
+    for k in pairs(G.PROFILES) do
+        if k ~= VANILLA and k ~= 1 and k ~= 2 and k ~= 3 then extra[#extra + 1] = tostring(k) end
+    end
+    table.sort(extra)
+    for _, k in ipairs(extra) do keys[#keys + 1] = k end
+    return keys
+end
+
+local sp_picker
+
 -- Opening the picker reads every profile's saved stats so each tab can show them, but vanilla
--- only reads 1-3. V's are read here too, then the current profile is put back before vanilla
--- reads the rest.
+-- only reads 1-3 (Cryptid only its own three). The rest are read here, then the current
+-- profile is put back before vanilla reads its own.
 local sp_profile_select_func = G.FUNCS.profile_select
 G.FUNCS.profile_select = function(e)
+    -- A mod loaded after this one may have replaced the picker with one listing only its own
+    -- profiles (Cryptid does), which leaves no way back to V.
+    G.UIDEF.profile_select = sp_picker
     local current = G.SETTINGS.profile
-    if current ~= VANILLA and love.filesystem.getInfo(VANILLA .. '/profile.jkr') then
-        G:load_profile(VANILLA)
-        G.SETTINGS.profile = current
+    for _, p in ipairs(profile_keys()) do
+        if p ~= current and love.filesystem.getInfo(p .. '/profile.jkr') then G:load_profile(p) end
     end
+    G.SETTINGS.profile = current
     return sp_profile_select_func(e)
 end
 
-function G.UIDEF.profile_select()
+function sp_picker()
     G.focused_profile = G.focused_profile or G.SETTINGS.profile or 1
     -- A tab's label doubles as its id ('tab_but_' .. label, UI_definitions.lua:2398), which
     -- vanilla looks up by profile key after a delete, so each label IS the profile key.
     local tabs = {}
-    for _, p in ipairs({ VANILLA, 1, 2, 3 }) do
+    for _, p in ipairs(profile_keys()) do
         tabs[#tabs + 1] = {
             label = p,
             chosen = G.focused_profile == p,
@@ -509,12 +597,14 @@ function G.UIDEF.profile_select()
             tab_definition_function_args = p,
         }
     end
+    -- More than four tabs are narrowed to fit the screen.
     return create_UIBox_generic_options({ padding = 0, contents = {
         { n = G.UIT.R, config = { align = 'cm', padding = 0, draw_layer = 1, minw = 4 }, nodes = {
-            create_tabs({ tabs = tabs, snap_to_nav = true }),
+            create_tabs({ tabs = tabs, snap_to_nav = true, scale = #tabs > 4 and 0.75 or 1 }),
         }},
     }})
 end
+G.UIDEF.profile_select = sp_picker
 
 -- One line under the profile name saying what that profile runs.
 local sp_profile_option = G.UIDEF.profile_option
@@ -529,6 +619,8 @@ function G.UIDEF.profile_option(_profile)
         if mods and _profile == G.SETTINGS.profile and SP.unsaved(_profile) then
             text = text .. ', unsaved changes'
         end
+        local mod, slot = SP.redirect_of(_profile)
+        if mod then text = text .. '. ' .. mod .. ' opens ' .. slot .. ' instead' end
     end
     table.insert(t.nodes, 2, { n = G.UIT.R, config = { align = 'cm', padding = 0.02 }, nodes = {
         { n = G.UIT.T, config = { text = text, scale = 0.3, colour = G.C.UI.TEXT_LIGHT } },
@@ -579,12 +671,14 @@ end
 
 -- First main menu after launch: a game that starts on V with other mods still on, or on a new
 -- profile, gets that profile's mods and restarts. A profile with a saved list is left as it is,
--- so Mods-menu toggles take effect across the restart before they are saved.
+-- so Mods-menu toggles take effect across the restart before they are saved. A new profile a
+-- running mod moved the game into (Cryptid's M1) keeps the mods that brought it there, or
+-- borrowing another profile's list could switch that mod off again.
 local function launch_check()
     local p = G.SETTINGS.profile
     local data = SP.read(p)
     local want = p == VANILLA and SP.target_mods(VANILLA, nil, true)
-        or not data and SP.target_mods(p, SP.record_for(p))
+        or not data and not slot_owner(p) and SP.target_mods(p, SP.record_for(p))
         or nil
     if want and apply_mods(want) then
         if not data and p ~= VANILLA then apply_configs(SP.record_for(p) or {}) end
@@ -602,6 +696,8 @@ function set_main_menu_UI(...)
         SP.launch_checked = true
         launch_check()
     end
+    -- The run setup screen reads these picks for its previews too.
+    if SP.scrub_choices then SP.scrub_choices() end
     G.E_MANAGER:add_event(Event({
         blockable = false,
         blocking = false,
@@ -621,6 +717,54 @@ function set_main_menu_UI(...)
         end,
     }))
     return ret
+end
+
+--============================================================
+-- Run choices
+--============================================================
+-- A profile's last run can name a deck, stake or sleeve from a mod it no longer runs, and
+-- Steamodded's quick start looks those up without checking (run_select.lua:357). Picks that no
+-- longer exist are dropped, so the run falls back to Steamodded's defaults instead of crashing.
+local function known_key(v)
+    return G.P_CENTERS[v] or G.P_STAKES[v] or G.P_TAGS[v] or G.P_BLINDS[v]
+end
+
+function SP.scrub_choices()
+    local prof = G.PROFILES and G.PROFILES[G.SETTINGS.profile]
+    local setup = SMODS.RunSelect and SMODS.RunSelect.Setup
+    for _, t in ipairs({ prof and prof.last_choices or false, setup and setup.choices or false }) do
+        if type(t) == 'table' then
+            for k, v in pairs(t) do
+                if type(k) == 'string' and k:match('_choice$') and type(v) == 'string'
+                    and v:match('^%a+_') and not known_key(v) then
+                    t[k] = nil
+                end
+            end
+        end
+    end
+end
+
+if SMODS.RunSelect and SMODS.RunSelect.Functions and SMODS.RunSelect.Functions.start_run then
+    local sp_start_run = SMODS.RunSelect.Functions.start_run
+    SMODS.RunSelect.Functions.start_run = function(...)
+        SP.scrub_choices()
+        return sp_start_run(...)
+    end
+end
+
+-- A run saved under a different mod list has no shop rate for card types added since, and
+-- Steamodded only fills those in for new runs (game_object.lua:1316), so the first shop roll
+-- crashes. Missing rates are filled with the type's own default before the save loads.
+local sp_game_start_run = Game.start_run
+function Game:start_run(args)
+    local saved = args and type(args.savetext) == 'table' and args.savetext.GAME
+    if type(saved) == 'table' then
+        for _, v in pairs(SMODS.ConsumableTypes or {}) do
+            local key = v.key:lower() .. '_rate'
+            if saved[key] == nil then saved[key] = v.shop_rate or 0 end
+        end
+    end
+    return sp_game_start_run(self, args)
 end
 
 --============================================================
